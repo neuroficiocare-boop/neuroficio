@@ -1,7 +1,9 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortalApi, CareApiError } from '@/lib/portal/api-client';
+import { loginFields } from '@/lib/portal/auth-form';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Activity, ArrowRight, ArrowUpRight, CalendarDays, Check, CheckCircle2, ChevronRight, ClipboardList, FileText, Heart, LayoutDashboard, LogOut, Plus, Printer, RefreshCw, Search, ShieldCheck, Stethoscope, TrendingUp, Users } from 'lucide-react';
 import type { Mutation, Observation, PortalData, Report, Tab } from '@/lib/portal/types';
 
@@ -15,17 +17,7 @@ const tabs: { id: Tab; label: string; icon: typeof Heart }[] = [
   { id: 'appointments', label: 'Appointments', icon: CalendarDays }, { id: 'reports', label: 'Progress reports', icon: FileText },
 ];
 
-async function api(path: string, body?: object) {
-  const response = await fetch(`/api/portal/${path}`, { method: body ? 'POST' : 'GET', cache: 'no-store', headers: body ? { 'Content-Type': 'application/json' } : {}, ...(body ? { body: JSON.stringify(body) } : {}) });
-  const result = await response.json();
-  if (!response.ok) throw new CareApiError(result.error || 'The care service could not complete this request.', response.status);
-  return result;
-}
-
-class CareApiError extends Error {
-  status: number;
-  constructor(message: string, status: number) { super(message); this.status = status; }
-}
+const api = createPortalApi();
 
 function Empty({ title, children }: { title: string; children: ReactNode }) {
   return <div className="cp-empty"><ClipboardList size={28} /><h3>{title}</h3><p>{children}</p></div>;
@@ -97,28 +89,55 @@ export default function CarePortal({ connected }: { connected: boolean }) {
   const [passwordSetup, setPasswordSetup] = useState(false);
   const [resetMode, setResetMode] = useState(false);
   const [inviteTokens, setInviteTokens] = useState<{ access_token: string; refresh_token: string } | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const authEpoch = useRef(0);
+  const actionPending = useRef(false);
+  const entryStarted = useRef(false);
+  const accountLoad = useRef<Promise<void> | null>(null);
+  const sessionChannel = useRef<BroadcastChannel | null>(null);
   const [enrollment, setEnrollment] = useState<{ id: string; qr: string; secret: string } | null>(null);
 
-  async function loadAccount() {
-    const status = await api('auth') as AuthStatus;
-    setAuth(status);
-    if (status.passwordSetup) { setPasswordSetup(true); setLoading(false); return; }
-    if (status.staff && status.mfaRequired && !status.verified) { setLoading(false); return; }
-    const next = await api('data') as PortalData;
-    setData(next); setSelected(current => next.patients.some(p => p.id === current) ? current : next.patients[0]?.id ?? '');
-    setLoading(false);
+  function loadAccount(): Promise<void> {
+    if (accountLoad.current) return accountLoad.current;
+    const epoch = authEpoch.current;
+    const task = (async () => {
+      const status = await api('auth') as AuthStatus;
+      if (epoch !== authEpoch.current) return;
+      setAuth(status);
+      if (status.passwordSetup) { setAddress(status.email); setPasswordSetup(true); setLoading(false); return; }
+      if (status.staff && status.mfaRequired && !status.verified) { setLoading(false); return; }
+      const next = await api('data') as PortalData;
+      if (epoch !== authEpoch.current) return;
+      setData(next); setSelected(current => next.patients.some(p => p.id === current) ? current : next.patients[0]?.id ?? '');
+      setLoading(false);
+    })();
+    accountLoad.current = task;
+    void task.then(() => { if (accountLoad.current === task) accountLoad.current = null; }, () => { if (accountLoad.current === task) accountLoad.current = null; });
+    return task;
+  }
+
+  function clearAccount() {
+    authEpoch.current += 1; accountLoad.current = null;
+    setData(null); setAuth(null); setEnrollment(null); setInviteTokens(null);
+    setPasswordSetup(false); setResetMode(false); setCodeSent(false); setSelected('');
+    setAddress(''); setTab('overview'); setShowPassword(false); setLoading(false);
   }
 
   async function refreshAccount() {
+    if (actionPending.current) return;
+    const epoch = authEpoch.current;
     setBusy(true); setError(''); setNotice('');
-    try { await loadAccount(); setNotice('Care record refreshed.'); }
+    try { await loadAccount(); if (epoch === authEpoch.current) setNotice('Care record refreshed.'); }
     catch (e) {
+      if (epoch !== authEpoch.current) return;
       setError((e as Error).message);
       if (e instanceof CareApiError && (e.status === 401 || e.status === 403)) setData(null);
-    } finally { setBusy(false); }
+    } finally { if (epoch === authEpoch.current) setBusy(false); }
   }
 
   useEffect(() => {
+    if (entryStarted.current) return;
+    entryStarted.current = true;
     const query = new URLSearchParams(window.location.search);
     if (query.get('login') === 'doctor' || query.get('login') === 'member') setLoginRole(query.get('login') as 'doctor' | 'member');
     const fragment = new URLSearchParams(window.location.hash.slice(1));
@@ -137,31 +156,72 @@ export default function CarePortal({ connected }: { connected: boolean }) {
     // Legacy preview links no longer open records without authentication.
     if (query.has('demo')) window.history.replaceState(null, '', '/portal');
 
-    if (connected) loadAccount().catch((e: Error) => { if (!(e instanceof CareApiError) || e.status !== 401) setError(e.message); setLoading(false); });
+    const epoch = authEpoch.current;
+    if (connected) loadAccount().catch((e: Error) => { if (epoch !== authEpoch.current) return; if (!(e instanceof CareApiError) || e.status !== 401) setError(e.message); setLoading(false); });
     // Account data is loaded once on entry; all mutations explicitly refresh it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected]);
 
-  async function signOut() {
-    setBusy(true); setError('');
+  useEffect(() => {
+    const clearFromOtherTab = () => { clearAccount(); setError(''); setNotice('You have signed out in another tab.'); };
+    const loggedOutElsewhere = (event: StorageEvent) => {
+      if (event.key === 'nf-portal-signout' && event.newValue) clearFromOtherTab();
+    };
     try {
-      if (!demo) await api('auth', { action: 'logout' });
-      setData(null); setAuth(null);  setEnrollment(null); setInviteTokens(null); setPasswordSetup(false); setResetMode(false); setNotice(''); setCodeSent(false); setTab('overview');
+      const channel = new BroadcastChannel('nf-portal-session'); sessionChannel.current = channel;
+      channel.onmessage = event => { if (event.data?.type === 'signed-out') clearFromOtherTab(); };
+    } catch { /* The storage event remains available in older browsers. */ }
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) { clearAccount(); setLoading(true); void loadAccount().catch(() => setLoading(false)); }
+    };
+    window.addEventListener('storage', loggedOutElsewhere);
+    window.addEventListener('pageshow', restore);
+    return () => { sessionChannel.current?.close(); sessionChannel.current = null; window.removeEventListener('storage', loggedOutElsewhere); window.removeEventListener('pageshow', restore); };
+    // These handlers only use refs, setters and the shared API.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function signOut() {
+    if (actionPending.current) return;
+    actionPending.current = true; setBusy(true); setError('');
+    // Hide records immediately. Do not let an older load put them back.
+    const pendingLoad = accountLoad.current;
+    clearAccount(); setNotice('Signing out?');
+    try {
+      // Let any earlier refresh finish before deleting its cookies.
+      await pendingLoad?.catch(() => {});
+      await api('auth', { action: 'logout' });
+      sessionChannel.current?.postMessage({ type: 'signed-out' });
+      try { localStorage.setItem('nf-portal-signout', String(Date.now())); } catch { /* Private browsing may disallow storage. */ }
+      setNotice('You have signed out.');
       window.history.replaceState(null, '', '/portal');
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+    } catch (e) {
+      setNotice(''); setError(`${(e as Error).message} Sign-out could not be confirmed. Please retry.`);
+    } finally { actionPending.current = false; setBusy(false); }
   }
 
-  async function authenticate(action: object) {
+  async function authenticate(action: object): Promise<boolean> {
+    if (actionPending.current) return false;
+    actionPending.current = true;
+    const epoch = ++authEpoch.current; accountLoad.current = null;
     setBusy(true); setError(''); setNotice('');
     try {
       const result = await api('auth', action);
+      if (epoch !== authEpoch.current) return false;
       if (result.message) { setNotice(result.message); setCodeSent(true); }
-      else if (result.passwordSetup) { setPasswordSetup(true); setInviteTokens(null); }
+      else if (result.passwordSetup) { setAddress(result.email ?? ''); setPasswordSetup(true); setResetMode(false); setInviteTokens(null); }
       else if (result.qr) setEnrollment(result);
-      else { setEnrollment(null); setInviteTokens(null); setPasswordSetup(false); setResetMode(false); await loadAccount(); }
-    } catch (e) { setError((e as Error).message); }
-    finally { setBusy(false); }
+      else {
+        setEnrollment(null); setInviteTokens(null); setPasswordSetup(false); setResetMode(false);
+        // Credentials succeeded. A failure loading records must not look like a
+        // failed password, or make someone set their password again.
+        if (result.passwordSaved) setNotice('Your password has been saved. Use it with your email on future visits.');
+        try { await loadAccount(); }
+        catch (e) { if (epoch === authEpoch.current) setError(`You are signed in, but your care workspace could not be loaded. ${(e as Error).message}`); }
+      }
+      return true;
+    } catch (e) { if (epoch === authEpoch.current) setError((e as Error).message); return false; }
+    finally { actionPending.current = false; setBusy(false); }
   }
 
   const staff = data?.role !== 'patient';
@@ -204,22 +264,24 @@ export default function CarePortal({ connected }: { connected: boolean }) {
     </> : <>
       <span className="cp-icon-tile"><ShieldCheck /></span><span className="cp-kicker">Welcome to NeuroFicio</span>
       <h2>{passwordSetup || inviteTokens ? 'Create your password' : resetMode ? 'Set up or reset your password' : loginRole === 'doctor' ? 'Doctor login' : loginRole === 'member' ? 'Care member login' : 'Welcome to your care portal'}</h2>
-      <p>{passwordSetup || inviteTokens ? 'Choose a password you will use for future visits. Use at least 12 characters.' : resetMode ? 'We will email a link to your registered address. Open it in this browser to choose your password.' : loginRole ? 'Sign in with your registered email and password. Your account determines which workspace opens.' : 'Choose how you would like to sign in.'}</p>{messages}
+      <p>{passwordSetup || inviteTokens ? 'Choose a password you will use for future visits. Use at least 12 characters. Wait for the password-saved confirmation before leaving this page.' : resetMode ? 'We will email a link to your registered address. Open the latest email in this browser, then save your password. Requesting a link alone does not set a password.' : loginRole ? 'Sign in with your registered email and password. Your account determines which workspace opens.' : 'Choose how you would like to sign in.'}</p>{messages}
       {!passwordSetup && !inviteTokens && !resetMode && <div className="cp-login-options" aria-label="Choose your login">{(['doctor', 'member'] as const).map(role => <button key={role} type="button" aria-pressed={loginRole === role} className={`cp-login-option ${loginRole === role ? 'active' : ''}`} disabled={busy} onClick={() => { setLoginRole(role); setNotice(''); setError(''); }}>{role === 'doctor' ? <Stethoscope size={24} /> : <Heart size={24} />}<strong>{role === 'doctor' ? 'Doctor login' : 'Care member login'}</strong><span>{role === 'doctor' ? 'Manage care plans, reviews and progress.' : 'Follow your care plan and see your progress.'}</span><ArrowRight size={18} /></button>)}</div>}
       {(loginRole || inviteTokens || passwordSetup || resetMode) && (connected ? <form onSubmit={async e => {
-        e.preventDefault(); const form = e.currentTarget; const f = new FormData(form);
+        e.preventDefault(); const form = e.currentTarget; const f = new FormData(form); const credentials = loginFields(f, address); setAddress(credentials.email);
         if ((passwordSetup || inviteTokens) && f.get('password') !== f.get('confirm_password')) { setError('The passwords do not match.'); return; }
-        const action = inviteTokens ? { action: 'accept-invitation-link', email: address, password: f.get('password'), ...inviteTokens } : passwordSetup ? { action: 'set-password', password: f.get('password') } : resetMode ? { action: 'request-password-reset', email: address } : { action: 'password-login', email: address, password: f.get('password') };
-        await authenticate(action);
-        form.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => { input.value = ''; });
+        const action = inviteTokens ? { action: 'accept-invitation-link', email: credentials.email, password: credentials.password, ...inviteTokens } : passwordSetup ? { action: 'set-password', password: credentials.password } : resetMode ? { action: 'request-password-reset', email: credentials.email } : { action: 'password-login', email: credentials.email, password: credentials.password };
+        if (await authenticate(action)) form.querySelectorAll<HTMLInputElement>('input[name="password"], input[name="confirm_password"]').forEach(input => { input.value = ''; });
       }}><fieldset disabled={busy}>
-        {!passwordSetup && <Field label="Email address"><input type="email" required value={address} onChange={e => setAddress(e.target.value)} autoComplete="username" maxLength={254} placeholder="you@example.com" /></Field>}
-        {!resetMode && <Field label={passwordSetup || inviteTokens ? 'New password' : 'Password'}><input name="password" type="password" required minLength={passwordSetup || inviteTokens ? 12 : 1} maxLength={128} autoComplete={passwordSetup || inviteTokens ? 'new-password' : 'current-password'} /></Field>}
-        {(passwordSetup || inviteTokens) && <Field label="Confirm new password"><input name="confirm_password" type="password" required minLength={12} maxLength={128} autoComplete="new-password" /></Field>}
+        {<Field label="Email address"><input name="email" id="portal-email" type="email" required readOnly={passwordSetup} value={passwordSetup ? (auth?.email ?? address) : address} onChange={e => setAddress(e.target.value)} autoComplete="username" maxLength={254} placeholder="you@example.com" /></Field>}
+        {!resetMode && <Field label={passwordSetup || inviteTokens ? 'New password' : 'Password'}><input name="password" id="portal-password" type={showPassword ? 'text' : 'password'} required minLength={passwordSetup || inviteTokens ? 12 : 1} maxLength={128} autoComplete={passwordSetup || inviteTokens ? 'new-password' : 'current-password'} /></Field>}
+        {(passwordSetup || inviteTokens) && <Field label="Confirm new password"><input name="confirm_password" id="portal-confirm-password" type={showPassword ? 'text' : 'password'} required minLength={12} maxLength={128} autoComplete="new-password" /></Field>}
+        {!resetMode && <label className="cp-show-password"><input type="checkbox" checked={showPassword} onChange={e => setShowPassword(e.target.checked)} />Show password</label>}
         <button className="cp-button cp-wide">{busy ? 'Please wait?' : passwordSetup || inviteTokens ? 'Save password and continue' : resetMode ? codeSent ? 'Send another setup link' : 'Email password setup link' : 'Sign in'}<ArrowRight size={17} /></button>
       </fieldset></form> : <div className="cp-alert">Email access is temporarily unavailable. Please contact your care team.</div>)}
       {connected && !inviteTokens && !passwordSetup && loginRole && <div className="cp-login-links"><button className="cp-text-button" disabled={busy} onClick={() => { setResetMode(!resetMode); setCodeSent(false); setNotice(''); setError(''); }}>{resetMode ? 'Back to sign-in' : 'First visit or forgot your password?'}</button><p>New care member? Your care team will invite you.</p></div>}
       {(passwordSetup || inviteTokens) && <button className="cp-text-button" disabled={busy} onClick={signOut}>Cancel and sign out</button>}
+      {auth && !passwordSetup && !inviteTokens && <div className="cp-login-links"><button type="button" className="cp-text-button" disabled={busy} onClick={refreshAccount}>Retry opening workspace</button><button type="button" className="cp-text-button" disabled={busy} onClick={signOut}>Sign out</button></div>}
+      {!auth && error.includes('Sign-out could not be confirmed') && <button type="button" className="cp-text-button" disabled={busy} onClick={signOut}>Retry sign-out</button>}
       <small className="cp-login-privacy"><ShieldCheck size={14} />Email verification · Individual care member access</small>
     </>}</section></div><footer className="cp-login-footer">NeuroFicio by Therapy Partners <span>Care portal · Initial release</span></footer></main>;
 
@@ -228,10 +290,10 @@ export default function CarePortal({ connected }: { connected: boolean }) {
   const nextAppointment = appointments.find(a => Date.parse(a.starts_at) >= Date.now());
 
   return <div className={`cp-app ${staff ? 'cp-clinical' : 'cp-patient'}`}><a className="cp-skip" href="#care-content">Skip to care content</a>
-    <aside className="cp-sidebar"><Link href="/" className="cp-wordmark">neuro<span>ficio</span><small>CARE PORTAL</small></Link><div className="cp-space-label">{staff ? 'Clinical workspace' : 'Your recovery space'}</div><nav aria-label="Care portal">{tabs.filter(t => staff || t.id !== 'patients').map(({ id, label, icon: Icon }) => <button key={id} className={tab === id ? 'active' : ''} aria-current={tab === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={19} /><span>{staff && id === 'notes' ? 'Clinical notes' : label}</span>{staff && id === 'checkin' && openReviews.length > 0 && <small>{openReviews.length}</small>}</button>)}</nav><div className="cp-sidebar-bottom"><div className="cp-help"><Heart size={20} /><strong>Care is a shared journey.</strong><p>Small steps and regular reviews help your team understand your needs.</p></div><Link href="/contact">Contact NeuroFicio <ArrowUpRight size={15} /></Link><button disabled={busy} onClick={() => { setPasswordSetup(true); setData(null); setNotice(''); setError(''); }}><ShieldCheck size={17} />Set or change password</button><button onClick={signOut} disabled={busy}><LogOut size={17} />{demo ? 'Back to sign-in' : 'Sign out'}</button></div></aside>
+    <aside className="cp-sidebar"><Link href="/" className="cp-wordmark">neuro<span>ficio</span><small>CARE PORTAL</small></Link><div className="cp-space-label">{staff ? 'Clinical workspace' : 'Your recovery space'}</div><nav aria-label="Care portal">{tabs.filter(t => staff || t.id !== 'patients').map(({ id, label, icon: Icon }) => <button key={id} className={tab === id ? 'active' : ''} aria-current={tab === id ? 'page' : undefined} onClick={() => navigate(id)}><Icon size={19} /><span>{staff && id === 'notes' ? 'Clinical notes' : label}</span>{staff && id === 'checkin' && openReviews.length > 0 && <small>{openReviews.length}</small>}</button>)}</nav><div className="cp-sidebar-bottom"><div className="cp-help"><Heart size={20} /><strong>Care is a shared journey.</strong><p>Small steps and regular reviews help your team understand your needs.</p></div><Link href="/contact">Contact NeuroFicio <ArrowUpRight size={15} /></Link><button disabled={busy} onClick={() => { setAddress(data.email); setPasswordSetup(true); setData(null); setNotice(''); setError(''); }}><ShieldCheck size={17} />Set or change password</button><button onClick={signOut} disabled={busy}><LogOut size={17} />{demo ? 'Back to sign-in' : 'Sign out'}</button></div></aside>
     <div className="cp-workspace"><header className="cp-topbar"><div><span className="cp-kicker">{staff ? 'Care team' : 'Care member portal'}</span><span className="cp-topbar-date">{date(today())}</span></div><div className="cp-account">{!demo && <button className="cp-text-button" disabled={busy} onClick={refreshAccount} aria-label="Refresh care record"><RefreshCw size={17} /></button>}<span className="cp-avatar">{staff ? 'DR' : (patient?.name[0] ?? 'P')}</span><span><strong>{staff ? (data.role === 'lead' ? 'Lead clinician' : 'Treating clinician') : (patient?.name ?? 'Care member account')}</strong><small>{data.email}</small></span></div></header>
       <main id="care-content" className="cp-content" tabIndex={-1}><div className="cp-page-heading"><div><div className="cp-breadcrumb">Care portal <ChevronRight size={12} />{tabs.find(t => t.id === tab)?.label}</div><h1>{tab === 'overview' ? (staff ? 'A clear view of your care.' : `Hello, ${patient?.name.split(' ')[0] ?? 'there'}.`) : tab === 'patients' ? 'Every care member. A personal journey.' : tabs.find(t => t.id === tab)?.label}</h1><p>{tab === 'overview' ? (staff ? 'Keep care coordinated, review progress and plan the next step.' : 'Your next step starts here. Let’s keep moving forward, together.') : patient ? `${patient.name} · ${patient.condition}` : 'Select or add a care member to begin.'}</p></div>{!staff && plan && tab === 'overview' && <button className="cp-button" onClick={() => navigate('checkin')}>Record today’s check-in <Plus size={17} /></button>}</div>
-      {staff && data.patients.length > 0 && tab !== 'patients' && <div className="cp-care member-picker"><Users size={18} /><label htmlFor="care-patient">Care member record</label><select id="care-patient" value={selected} onChange={e => { setSelected(e.target.value); setNotice(''); setError(''); }}>{data.patients.map(p => <option value={p.id} key={p.id}>{p.name} · {p.condition}</option>)}</select>{data.role === 'lead' && <span className="cp-badge">Clinic-wide access</span>}</div>}
+      {staff && data.patients.length > 0 && tab !== 'patients' && <div className="cp-patient-picker"><Users size={18} /><label htmlFor="care-patient">Care member record</label><select id="care-patient" value={selected} onChange={e => { setSelected(e.target.value); setNotice(''); setError(''); }}>{data.patients.map(p => <option value={p.id} key={p.id}>{p.name} · {p.condition}</option>)}</select>{data.role === 'lead' && <span className="cp-badge">Clinic-wide access</span>}</div>}
       {messages}
 
       {tab === 'patients' && staff && <><div className="cp-card"><div className="cp-card-head"><h2>Care member registry <span className="cp-count">{data.patients.length}</span></h2><label className="cp-search"><Search size={17} /><input aria-label="Search care members" placeholder="Search name or care pathway" value={search} onChange={e => setSearch(e.target.value)} /></label></div><div className="cp-table-scroll"><table><thead><tr><th>Care member</th><th>Care pathway</th><th>Review queue</th><th>Record</th></tr></thead><tbody>{data.patients.filter(p => `${p.name} ${p.condition}`.toLowerCase().includes(search.toLowerCase())).map(p => <tr key={p.id}><td><strong>{p.name}</strong><small className="cp-cell-sub">{p.email}</small></td><td>{p.condition}</td><td>{data.checkins.filter(c => c.patient_id === p.id && !c.reviewed_at).length} check-ins</td><td><button className="cp-text-button" onClick={() => { setSelected(p.id); navigate('overview'); }}>Open record <ArrowRight size={15} /></button></td></tr>)}</tbody></table></div>{!data.patients.length && <Empty title="Your first care member starts here">Create a record below, then add an assessment and home-care programme.</Empty>}</div>

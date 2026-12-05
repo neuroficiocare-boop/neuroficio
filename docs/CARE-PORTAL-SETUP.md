@@ -1,3 +1,13 @@
+## Authentication reliability update ? 5 December 2026
+
+Login now reads the named email/password fields from FormData so browser autofill cannot leave a stale email in React state. Password bytes are preserved, with an optional Show password control. Setup displays the verified account email and gives an explicit password-saved confirmation; requesting an email alone does not create a password. Verified recovery sessions no longer require a historic invitation flag.
+
+Login outages, timeouts, rate limits, unverified accounts and genuinely rejected credentials have separate responses. Password reset responses stay identical for unknown accounts and delivery failures to avoid exposing care-account membership. Delivery failures log only a safe provider code/status for support; the UI does not promise that an email was sent. Transient verification failures preserve cookies, and rotated refresh credentials are saved before a later verification request can fail. Disabled staff MFA no longer calls the authenticator provider. Existing row-level role and clinic/member isolation still apply.
+
+Logout does not refresh the session first. It revokes the local session when possible, always clears portal cookies, waits for an earlier workspace refresh before clearing them, hides records immediately, and notifies other tabs without storing credentials. Old in-flight requests cannot restore workspace state. A network failure never reports sign-out as confirmed.
+
+Run `node --test --test-isolation=none scripts/test-care-auth.mjs scripts/test-care-session.mjs scripts/test-care-access.mjs scripts/test-care-validation.mjs`. Provider interactions use controlled mocks; the owner must perform the final sign-in with their own saved password. No user passwords are reset by the deployment and no real care records are used by these tests.
+
 ## Password access update ? 24 November 2026
 
 The portal now uses email and password for returning visits. Accounts remain invitation-only; choosing Doctor or Care member does not grant permissions. New invitations ask the recipient to confirm their email and choose a password of 12?128 characters. Existing signed-in users can choose **Set or change password**. Signed-out users choose their login type, then **First visit or forgot your password?** to request a PKCE-protected setup/reset email; open it in the same browser within 15 minutes. Passwords are managed by Supabase Auth and are never stored in application tables or browser storage.
